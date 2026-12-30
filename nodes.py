@@ -2,51 +2,66 @@ import math
 import torch
 import torch.nn.functional as F
 
-def build_antialiased_polygon(radius: float, sides: float, angle: float, dev: torch.device) -> tuple[torch.Tensor, float]:
-    # Analytical Area of a Regular n-gon
+MAX_KERNEL_RADIUS = 32
+SUBPIXEL_SAMPLES = 4
+
+
+def build_antialiased_polygon(radius: float, sides: float, angle: float) -> tuple[torch.Tensor, float]:
+    """Build a sub-pixel anti-aliased regular n-gon kernel on CPU.
+
+    Returns the normalized coverage kernel and its analytic area in square pixels.
+    """
     analytic_area = 0.5 * sides * (radius ** 2) * math.sin(2.0 * math.pi / sides)
     if analytic_area < 1e-6:
         analytic_area = math.pi * (radius ** 2)
 
-    half_dim = max(int(math.ceil(radius + 0.5)), 0)
-    kernel_dim = 2 * half_dim + 1
+    half_dim = min(max(int(math.ceil(radius + 0.5)), 0), MAX_KERNEL_RADIUS)
 
-    # 4x4 subpixel grid for precise edge anti-aliasing and subpixel-level rendering
-    sub = 4
-    offsets = (torch.arange(sub, dtype=torch.float32, device=dev) + 0.5) / sub - 0.5
-    base_coords = torch.arange(-half_dim, half_dim + 1, dtype=torch.float32, device=dev)
+    if half_dim == 0 and radius < 0.25:
+        kernel = torch.tensor([[analytic_area]], dtype=torch.float32)
+        return kernel, analytic_area
+
+    # Uniform sub-pixel grid for anti-aliased edges and sub-pixel crystals.
+    offsets = (torch.arange(SUBPIXEL_SAMPLES, dtype=torch.float32) + 0.5) / SUBPIXEL_SAMPLES - 0.5
+    base_coords = torch.arange(-half_dim, half_dim + 1, dtype=torch.float32)
 
     grid_y, grid_x = torch.meshgrid(base_coords, base_coords, indexing="ij")
-    sub_y = grid_y.unsqueeze(-1).unsqueeze(-1) + offsets.view(1, 1, sub, 1)
-    sub_x = grid_x.unsqueeze(-1).unsqueeze(-1) + offsets.view(1, 1, 1, sub)
+    sub_y = grid_y.unsqueeze(-1).unsqueeze(-1) + offsets.view(1, 1, SUBPIXEL_SAMPLES, 1)
+    sub_x = grid_x.unsqueeze(-1).unsqueeze(-1) + offsets.view(1, 1, 1, SUBPIXEL_SAMPLES)
 
     dist = torch.hypot(sub_x, sub_y)
     theta = torch.atan2(sub_y, sub_x)
 
     safe_radius = max(radius, 1e-5)
+    # Clamp cosine before asin to prevent float32 rounding outside [-1, 1] from producing NaNs.
+    cos_wave = torch.cos(sides * (theta + angle)).clamp(-1.0, 1.0)
     env = safe_radius * math.cos(math.pi / sides) / torch.cos(
-        (2.0 * torch.asin(torch.cos(sides * (theta + angle))) + math.pi) / (2.0 * sides)
+        (2.0 * torch.asin(cos_wave) + math.pi) / (2.0 * sides)
     )
 
     coverage = (dist <= env).to(torch.float32).mean(dim=(-2, -1))
-    cov_sum = coverage.sum().item()
+    cov_sum = float(coverage.sum().item())
 
     if cov_sum > 1e-6:
-        # We normalize the weights to match the exact analytical area of the polygon.
-        coverage = coverage * (analytic_area / cov_sum)
+        # Normalize weights to match the exact analytic polygon area.
+        coverage.mul_(analytic_area / cov_sum)
     else:
-        coverage = torch.zeros((1, 1), dtype=torch.float32, device=dev)
-        coverage[0, 0] = analytic_area
+        coverage = torch.tensor([[analytic_area]], dtype=torch.float32)
 
     return coverage, analytic_area
 
-def sample_crystal(mean_px: float, sigma_log: float, gen: torch.Generator, dev: torch.device) -> tuple[torch.Tensor, float]:
+
+def sample_crystal(mean_px: float, sigma_log: float, gen: torch.Generator) -> tuple[torch.Tensor, float]:
+    """Sample a random polygonal crystal footprint using a log-normal size distribution."""
     sides = float(torch.clamp(torch.normal(6.0, 1.5, size=(1,), generator=gen), 3.0, 10.0).item())
     angle = float(torch.rand(1, generator=gen).item() * 2.0 * math.pi)
-    scale_var = math.exp(float(torch.normal(math.log(max(mean_px, 0.05)), sigma_log, size=(1,), generator=gen).item()))
-    scaled_diam = min(max(scale_var, 0.05), 3.0 * max(mean_px, 0.5))
+    log_mean = math.log(max(mean_px, 0.05))
+    scale_var = math.exp(float(torch.normal(log_mean, sigma_log, size=(1,), generator=gen).item()))
+    max_diam = min(3.0 * max(mean_px, 0.5), float(MAX_KERNEL_RADIUS * 2))
+    scaled_diam = min(max(scale_var, 0.05), max_diam)
     radius = scaled_diam * 0.5
-    return build_antialiased_polygon(radius, sides, angle, dev)
+    return build_antialiased_polygon(radius, sides, angle)
+
 
 class CrystallographicFilmGrain:
     @classmethod
@@ -54,15 +69,52 @@ class CrystallographicFilmGrain:
         return {
             "required": {
                 "image": ("IMAGE",),
-                "filling": ("FLOAT", {"default": 0.25, "min": 0.05, "max": 0.85, "step": 0.01}),
-                "grain_size": ("FLOAT", {"default": 5.0, "min": 0.5, "max": 64.0, "step": 0.1}),
-                "reference_resolution": ("INT", {"default": 1024, "min": 0, "max": 8192, "step": 64}),
-                "layers": ("INT", {"default": 30, "min": 5, "max": 120, "step": 1}),
-                "size_variability": ("FLOAT", {"default": 0.25, "min": 0.05, "max": 2.0, "step": 0.05}),
-                "channel_correlation": ("FLOAT", {"default": 0.67, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "gamma": ("FLOAT", {"default": 2.4, "min": 1.0, "max": 3.0, "step": 0.1}),
-                "seed": ("INT", {"default": 42, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
-            }
+                "filling": ("FLOAT", {
+                    "default": 0.25, "min": 0.05, "max": 0.85, "step": 0.01,
+                    "tooltip": "Fraction of each emulsion layer surface covered by silver halide crystals.",
+                }),
+                "grain_size": ("FLOAT", {
+                    "default": 5.0, "min": 0.5, "max": 64.0, "step": 0.1,
+                    "tooltip": "Mean crystal diameter in pixels at the reference resolution.",
+                }),
+                "reference_resolution": ("INT", {
+                    "default": 1024, "min": 0, "max": 8192, "step": 64,
+                    "tooltip": "Target max(width, height) used to keep grain scale resolution-independent. Set to 0 for fixed pixel size.",
+                }),
+                "layers": ("INT", {
+                    "default": 30, "min": 5, "max": 120, "step": 1,
+                    "tooltip": "Number of stacked emulsion layers simulated sequentially.",
+                }),
+                "size_variability": ("FLOAT", {
+                    "default": 0.25, "min": 0.05, "max": 2.0, "step": 0.05,
+                    "tooltip": "Log-normal standard deviation of crystal sizes. Higher values yield rougher, more organic grain.",
+                }),
+                "channel_correlation": ("FLOAT", {
+                    "default": 0.67, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Probability that RGB channels share the same crystal germs (1.0 = monochrome structure, 0.0 = independent).",
+                }),
+                "grain_colorfulness": ("FLOAT", {
+                    "default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Chroma saturation of the grain residual (0.0 = pure luminance grain, 1.0 = full color grain).",
+                }),
+                "strength": ("FLOAT", {
+                    "default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Blend strength between the original image and the grained result.",
+                }),
+                "gamma": ("FLOAT", {
+                    "default": 2.4, "min": 1.0, "max": 3.0, "step": 0.1,
+                    "tooltip": "Working gamma used to linearize the image before simulation and re-encode after (2.4 for sRGB).",
+                }),
+                "seed": ("INT", {
+                    "default": 42, "min": 0, "max": 0xFFFFFFFFFFFFFFFF,
+                    "tooltip": "Random seed for deterministic crystal generation.",
+                }),
+            },
+            "optional": {
+                "mask": ("MASK", {
+                    "tooltip": "Optional mask controlling where grain is applied (white = full strength, black = original image).",
+                }),
+            },
         }
 
     RETURN_TYPES = ("IMAGE",)
@@ -78,73 +130,132 @@ class CrystallographicFilmGrain:
         layers: int,
         size_variability: float,
         channel_correlation: float,
+        grain_colorfulness: float,
+        strength: float,
         gamma: float,
         seed: int,
+        mask: torch.Tensor | None = None,
     ):
+        if strength <= 0.0 or layers <= 0:
+            return (image,)
+
         dev = image.device
-        linear_img = torch.clamp(image, 0.0, 1.0).pow(gamma).permute(0, 3, 1, 2)
+        orig_dtype = image.dtype
+
+        # Separate RGB (or grayscale) channels from any trailing alpha channel.
+        if image.shape[-1] > 3:
+            rgb = image[..., :3]
+            extra_channels = image[..., 3:]
+        else:
+            rgb = image
+            extra_channels = None
+
+        # Convert to linear light and NCHW layout in float32 for numerical stability.
+        linear_img = rgb.to(torch.float32).clamp(0.0, 1.0).pow(gamma).permute(0, 3, 1, 2).contiguous()
         b, c, h, w = linear_img.shape
 
-        # Scaling the physical grain size relative to a reference resolution
-        if reference_resolution > 0:
-            scale_factor = max(h, w) / float(reference_resolution)
-        else:
-            scale_factor = 1.0
-
+        # Scale physical crystal size relative to the reference resolution.
+        scale_factor = (max(h, w) / float(reference_resolution)) if reference_resolution > 0 else 1.0
         effective_grain_size = grain_size * scale_factor
 
-        cpu_gen = torch.Generator(device="cpu").manual_seed(seed)
-        gpu_gen = torch.Generator(device=dev).manual_seed(seed)
+        # Mask to signed 63-bit range to avoid OverflowError on Windows builds.
+        safe_seed = int(seed) & 0x7FFFFFFFFFFFFFFF
+        cpu_gen = torch.Generator(device="cpu").manual_seed(safe_seed)
+
+        # PyTorch MPS backends may lack torch.poisson; fall back to CPU RNG when needed.
+        rng_dev = torch.device("cpu") if dev.type == "mps" else dev
+        rand_gen = torch.Generator(device=rng_dev).manual_seed(safe_seed)
 
         accum = torch.zeros_like(linear_img)
         per_layer_cap = linear_img / float(layers)
 
-        # The mass of the seeds Lambda = -ln(1 - f) is scale-invariant.
+        # Scale-invariant Boolean germ mass: Lambda = -ln(1 - f).
         germ_mass = -math.log(max(1.0 - filling, 1e-5))
 
+        # Pre-allocate Poisson rate buffers and reuse them across layers.
+        rate_shared = torch.empty((b, 1, h, w), dtype=torch.float32, device=rng_dev)
+        use_color_indep = c > 1 and channel_correlation < 1.0
+        rate_indep = torch.empty((b, c, h, w), dtype=torch.float32, device=rng_dev) if use_color_indep else None
+
         for _ in range(layers):
-            crystal, area = sample_crystal(effective_grain_size, size_variability, cpu_gen, dev)
-            # Poisson intensity per grid pixel
+            crystal_cpu, area = sample_crystal(effective_grain_size, size_variability, cpu_gen)
+            crystal = crystal_cpu.to(device=dev)
+
+            # Poisson germ intensity per pixel.
             lambda_k = germ_mass / max(area, 1e-6)
+            layer_budget = (linear_img - accum).clamp(min=0.0).minimum(per_layer_cap)
 
-            layer_budget = torch.clamp(per_layer_cap, min=torch.zeros_like(linear_img), max=(linear_img - accum))
+            rate_shared.fill_(lambda_k)
+            shared_counts = torch.poisson(rate_shared, generator=rand_gen)
 
-            # Generation of the number of crystals in a pixel according to a Poisson distribution
-            rate_shared = torch.full((b, 1, h, w), lambda_k, dtype=torch.float32, device=dev)
-            shared_counts = torch.poisson(rate_shared, generator=gpu_gen)
-
-            if c > 1 and channel_correlation < 1.0:
-                rate_indep = torch.full((b, c, h, w), lambda_k, dtype=torch.float32, device=dev)
-                indep_counts = torch.poisson(rate_indep, generator=gpu_gen)
-                mix_mask = torch.rand((b, 1, h, w), generator=gpu_gen, device=dev) < channel_correlation
+            if use_color_indep:
+                rate_indep.fill_(lambda_k)
+                indep_counts = torch.poisson(rate_indep, generator=rand_gen)
+                mix_mask = torch.rand((b, 1, h, w), generator=rand_gen, device=rng_dev) < channel_correlation
                 counts = torch.where(mix_mask, shared_counts, indep_counts)
             else:
                 counts = shared_counts.expand(b, c, h, w)
+
+            if rng_dev != dev:
+                counts = counts.to(device=dev)
 
             seeds = counts * layer_budget
 
             pad = crystal.shape[0] // 2
             if pad > 0:
-                padded = F.pad(seeds, (pad, pad, pad, pad), mode="reflect")
+                # Fall back to replicate padding if the kernel radius exceeds image dimensions.
+                pad_mode = "reflect" if (pad < h and pad < w) else "replicate"
+                padded = F.pad(seeds, (pad, pad, pad, pad), mode=pad_mode)
                 weight = crystal.view(1, 1, crystal.shape[0], crystal.shape[1]).repeat(c, 1, 1, 1)
                 grown = F.conv2d(padded, weight, groups=c)
             else:
                 grown = seeds * crystal[0, 0]
 
-            grown = torch.minimum(grown, layer_budget)
-            accum += grown
+            # Cap crystal energy per layer to preserve physical light depletion on overlap.
+            accum.add_(torch.minimum(grown, layer_budget))
 
-        # Exposure compensation for each image in the batch
+        # Per-image exposure compensation across the batch.
         mean_in = linear_img.mean(dim=(1, 2, 3), keepdim=True)
         mean_out = accum.mean(dim=(1, 2, 3), keepdim=True).clamp(min=1e-6)
-        grainy = torch.clamp(accum * (mean_in / mean_out), 0.0, 1.0)
+        grainy = (accum * (mean_in / mean_out)).clamp(0.0, 1.0)
 
-        # Protection of light areas (print model)
+        # Highlight protection (printing model).
         alpha_mask = 1.0 - linear_img
-        final_linear = torch.clamp(alpha_mask * grainy + (1.0 - alpha_mask) * linear_img, 0.0, 1.0)
+        result_linear = (alpha_mask * grainy + (1.0 - alpha_mask) * linear_img).clamp(0.0, 1.0)
 
-        out_srgb = final_linear.pow(1.0 / gamma).permute(0, 2, 3, 1)
-        return (out_srgb,)
+        # Adjust grain colorfulness on the linear residual using Rec.709 luminance weights.
+        if c == 3 and grain_colorfulness < 1.0:
+            delta = result_linear - linear_img
+            luma_weights = torch.tensor([0.2126, 0.7152, 0.0722], dtype=torch.float32, device=dev).view(1, 3, 1, 1)
+            delta_luma = (delta * luma_weights).sum(dim=1, keepdim=True)
+            delta = delta_luma + grain_colorfulness * (delta - delta_luma)
+            result_linear = (linear_img + delta).clamp(0.0, 1.0)
+
+        # Apply global strength and optional spatial mask.
+        blend = torch.full((b, 1, h, w), float(strength), dtype=torch.float32, device=dev)
+        if mask is not None:
+            m = mask.to(device=dev, dtype=torch.float32)
+            if m.ndim == 2:
+                m = m.unsqueeze(0)
+            if m.shape[0] != b:
+                indices = torch.arange(b, device=dev) % m.shape[0]
+                m = m[indices]
+            m = m.unsqueeze(1)
+            if m.shape[-2:] != (h, w):
+                m = F.interpolate(m, size=(h, w), mode="bilinear", align_corners=False)
+            blend.mul_(m.clamp(0.0, 1.0))
+
+        final_linear = (linear_img + blend * (result_linear - linear_img)).clamp(0.0, 1.0)
+
+        # Re-encode gamma and convert back to NHWC layout.
+        out_rgb = final_linear.pow(1.0 / gamma).permute(0, 2, 3, 1)
+        if extra_channels is not None:
+            out = torch.cat([out_rgb, extra_channels.to(torch.float32)], dim=-1)
+        else:
+            out = out_rgb
+
+        return (out.to(dtype=orig_dtype),)
+
 
 NODE_CLASS_MAPPINGS = {
     "CrystallographicFilmGrain": CrystallographicFilmGrain,

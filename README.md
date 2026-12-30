@@ -1,22 +1,22 @@
 # ComfyUI Crystallographic Film Grain
 
-[![License: MIT](https://shields.io)](https://opensource.org)
-[![ComfyUI](https://shields.io)](https://github.com)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![ComfyUI](https://img.shields.io/badge/ComfyUI-Custom%20Node-green.svg)](https://github.com/comfyanonymous/ComfyUI)
 
-A physically-based photographic film grain synthesis custom node for **ComfyUI**, powered by **PyTorch** (GPU-accelerated).
+A physically-based, scale-invariant photographic film grain synthesis custom node for **ComfyUI**, powered by **PyTorch** (GPU-accelerated with CPU/MPS fallback).
 
-Instead of overlaying simple Gaussian/Poisson digital noise or static scanned grain textures, this node simulates the stochastic crystallographic structure of a silver halide (\(\text{AgX}\)) photographic emulsion as a multi-layered stack of polygonal crystals that absorb light sequentially.
+Instead of overlaying Gaussian/Poisson digital noise or static scanned grain textures, this node simulates the stochastic crystallographic structure of a silver halide ($\text{AgX}$) emulsion as a multi-layered stack of polygonal crystals that capture and deplete light sequentially.
 
 ---
 
 ## Features
 
-- **Physically-Based Emulsion Model:** Simulates light depletion across multiple depth layers of silver halide crystals.
-- **Polygonal Crystal Geometry:** Generates random polygonal kernels (triangles to decagons) with randomized orientations and log-normal size distributions.
-- **Boolean Overlap Correction:** Uses exact stochastic geometry (\(s = 1 - (1 - f)^{1/A}\)) to maintain accurate surface filling ratios even when crystals overlap.
-- **Inter-Channel Correlation:** Prevents unnatural RGB "chroma speckle" by correlating crystal births across color channels, mimicking real color film emulsions.
-- **Highlight Protection (Printing Model):** Preserves clean whites using alpha-composited optical density masking, preventing muddy highlights.
-- **Fast GPU Execution:** Implemented natively in PyTorch with full batch support.
+- **Physically-Based Emulsion Model:** Simulates sequential light depletion across stacked silver halide crystal layers.
+- **Scale-Invariant Poisson Seeding:** Uses continuous Poisson germ seeding ($\lambda_k = -\ln(1 - f) / A$) and 4×4 sub-pixel anti-aliased polygonal footprints so grain stays visually consistent from small previews to 4K/8K renders.
+- **Polygonal Crystal Geometry:** Generates randomized regular n-gons (3–10 sides) with random orientations and log-normal size distributions.
+- **Color Film Realism:** Combines **inter-channel correlation** with independent **grain colorfulness** control (Rec.709 linear luminance decomposition) to avoid harsh digital RGB speckle.
+- **Highlight Protection:** Applies a printing-model alpha mask to keep highlights clean and prevent muddy whites.
+- **Batch, RGBA & Mask Support:** Full batch support, optional spatial `MASK` input, preserved alpha channels, and zero external dependencies.
 
 ---
 
@@ -34,21 +34,21 @@ Instead of overlaying simple Gaussian/Poisson digital noise or static scanned gr
 3. Restart **ComfyUI**.
 
 ### Method 2: Via ComfyUI Manager (Legacy UI)
-1. Open **ComfyUI Manager** \(\rightarrow\) **Install via Git URL**.
-2. Paste the repository URL:
+1. Open **ComfyUI Manager** → **Install via Git URL**.
+2. Paste:
    ```text
    https://github.com/Vslav/ComfyUI-CrystallographicGrain.git
    ```
-3. Click **OK** and restart **ComfyUI**.
+3. Restart **ComfyUI**.
 
-*Note: No external Python packages are required. The node relies solely on ComfyUI's built-in `torch` environment.*
+*No external Python packages are required; the node uses ComfyUI's built-in `torch` environment.*
 
 ---
 
 ## Updating
 
-* **Via Nodes Manager:** Open **Extensions / Nodes Manager** $\rightarrow$ **Updates Available** and click **Update**.
-* **Via Terminal:** Navigate to `ComfyUI/custom_nodes/ComfyUI-CrystallographicGrain` and run:
+- **Via Nodes Manager:** Open **Extensions / Nodes Manager** → **Updates Available** and click **Update**.
+- **Via Terminal:** Inside `ComfyUI/custom_nodes/ComfyUI-CrystallographicGrain`, run:
   ```bash
   git pull
   ```
@@ -57,37 +57,41 @@ Instead of overlaying simple Gaussian/Poisson digital noise or static scanned gr
 
 ## Node Parameters
 
-Find the node in ComfyUI under **`image/postprocessing` $\rightarrow$ `Crystallographic Film Grain`**.
+Find the node in ComfyUI under **`image/postprocessing` → `Crystallographic Film Grain`**.
 
 | Parameter | Type | Default | Range | Description |
 | :--- | :---: | :---: | :---: | :--- |
-| **`image`** | `IMAGE` | — | — | Input image or batch of images. |
-| **`filling`** | `FLOAT` | `0.25` | `0.05 – 0.90` | **Surface Filling Ratio ($f$):** Percentage of each emulsion layer covered by $\text{AgX}$ crystals. Real photographic emulsions typically range between `0.15` and `0.30`. Higher values create denser, punchier grain. |
-| **`grain_size`** | `INT` | `5` | `1 – 31` (odd) | **Mean Crystal Size:** Average diameter of the crystals in pixels. Corresponds to film ISO/ASA sensitivity (larger crystals = higher ISO / coarser grain). |
-| **`layers`** | `INT` | `30` | `5 – 120` | **Emulsion Stack Depth ($N$):** Number of simulated crystal layers. Non-tabular B&W emulsions typically have `20–30` layers; tabular color emulsions can have up to `60–120`. More layers smooth out and average the grain structure. |
-| **`size_variability`** | `FLOAT` | `0.25` | `0.05 – 2.00` | **Log-Normal Standard Deviation ($\sigma$):** Controls variance in crystal sizes. Low values produce uniform, modern T-grain textures; high values produce organic, flaky, vintage film textures. |
-| **`channel_correlation`** | `FLOAT` | `0.67` | `0.00 – 1.00` | **RGB Channel Correlation:** Probability that R, G, and B channels share the same crystal seed and geometry. `1.0` produces pure achromatic (luminance) grain; `0.0` produces uncorrelated color speckle; `0.67` mimics natural color negative film. |
-| **`gamma`** | `FLOAT` | `2.4` | `1.0 – 3.0` | **Working Gamma:** Gamma curve used to linearize the input image before light-absorption simulation and re-encode it afterward (`2.4` for standard sRGB). |
-| **`seed`** | `INT` | `42` | `0 – 2^64-1` | Random seed for deterministic crystal generation across renders. |
+| **`image`** | `IMAGE` | — | — | Input image or batch of images (RGB, grayscale, or RGBA; alpha is preserved). |
+| **`mask`** *(optional)* | `MASK` | `None` | `0.0 – 1.0` | Spatial mask controlling grain placement (automatically resized if needed). |
+| **`filling`** | `FLOAT` | `0.25` | `0.05 – 0.85` | **Surface Filling Ratio ($f$):** Fraction of each layer covered by $\text{AgX}$ crystals. Real emulsions typically range around `0.15–0.30`. |
+| **`grain_size`** | `FLOAT` | `5.0` | `0.5 – 64.0` | **Mean Crystal Size:** Average crystal diameter in pixels at `reference_resolution`. Larger values simulate higher ISO / coarser grain. |
+| **`reference_resolution`** | `INT` | `1024` | `0 – 8192` | **Scale Reference:** Target `max(width, height)` for resolution-independent grain scaling. Set to `0` for fixed absolute pixel sizing. |
+| **`layers`** | `INT` | `30` | `5 – 120` | **Emulsion Stack Depth ($N$):** Number of simulated crystal layers. More layers produce smoother, tighter grain statistics. |
+| **`size_variability`** | `FLOAT` | `0.25` | `0.05 – 2.00` | **Log-Normal Spread ($\sigma$):** Variance in crystal sizes. Low values look uniform (modern T-grain); high values look organic and flaky. |
+| **`channel_correlation`** | `FLOAT` | `0.67` | `0.00 – 1.00` | **RGB Structure Correlation:** Probability that R, G, and B channels share crystal germs. `1.0` = identical crystal layout across channels; `0.0` = fully independent. |
+| **`grain_colorfulness`** | `FLOAT` | `1.0` | `0.00 – 1.00` | **Grain Chroma Saturation:** Desaturates the grain residual while keeping luminance texture (`0.0` = pure luminance grain). |
+| **`strength`** | `FLOAT` | `1.0` | `0.00 – 1.00` | **Blend Strength:** Mixes the grained image back with the original image in linear space. |
+| **`gamma`** | `FLOAT` | `2.4` | `1.0 – 3.0` | **Working Gamma:** Gamma curve used to linearize the input before light simulation and re-encode afterward (`2.4` for standard sRGB). |
+| **`seed`** | `INT` | `42` | `0 – 2^64-1` | Deterministic seed for crystal geometry and placement. |
 
 ---
 
 ## Recommended Presets
 
-* **Fine-Grain Modern B&W (Ilford Delta 100 style):**
-  `filling`: `0.25` | `grain_size`: `3` | `layers`: `60` | `size_variability`: `0.25` | `channel_correlation`: `1.0`
-* **Classic 400 ISO B&W (Ilford HP5 / Kodak Tri-X style):**
-  `filling`: `0.25` | `grain_size`: `5` | `layers`: `30` | `size_variability`: `0.50` | `channel_correlation`: `1.0`
-* **Standard Color Negative (Kodak Portra / Gold style):**
-  `filling`: `0.25` | `grain_size`: `5` | `layers`: `45` | `size_variability`: `0.35` | `channel_correlation`: `0.67`
-* **High-Speed Pushed Film (3200 ISO style):**
-  `filling`: `0.30` | `grain_size`: `9` | `layers`: `20` | `size_variability`: `0.85` | `channel_correlation`: `0.60`
+- **Fine-Grain Modern B&W (Ilford Delta 100 style):**
+  `filling`: `0.25` | `grain_size`: `3.0` | `reference_resolution`: `1024` | `layers`: `60` | `size_variability`: `0.25` | `channel_correlation`: `1.0` | `grain_colorfulness`: `0.0`
+- **Classic 400 ISO B&W (Ilford HP5 / Kodak Tri-X style):**
+  `filling`: `0.25` | `grain_size`: `5.0` | `reference_resolution`: `1024` | `layers`: `30` | `size_variability`: `0.50` | `channel_correlation`: `1.0` | `grain_colorfulness`: `0.0`
+- **Standard Color Negative (Kodak Portra / Gold style):**
+  `filling`: `0.25` | `grain_size`: `5.0` | `reference_resolution`: `1024` | `layers`: `45` | `size_variability`: `0.35` | `channel_correlation`: `0.67` | `grain_colorfulness`: `0.75`
+- **High-Speed Pushed Film (3200 ISO style):**
+  `filling`: `0.30` | `grain_size`: `9.0` | `reference_resolution`: `1024` | `layers`: `20` | `size_variability`: `0.85` | `channel_correlation`: `0.60` | `grain_colorfulness`: `0.85`
 
 ---
 
 ## Credits & Scientific Reference
 
-This implementation is based on the mathematical model and research published by **Aurélien Pierre**:
+This implementation is based on the mathematical model published by **Aurélien Pierre**:
 - [Stochastic photographic grain synthesis from crystallographic structure simulation](https://eng.aurelienpierre.com/2023/07/stochastic-photographic-grain-synthesis-from-crystallographic-structure-simulation/)
 
 ---

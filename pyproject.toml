@@ -1,12 +1,12 @@
 [project]
 name = "comfyui-crystallographic-grain"
-description = "Physically-based photographic film grain synthesis from crystallographic structure simulation for ComfyUI."
-version = "1.0.0"
+description = "Physically-based, scale-invariant photographic film grain synthesis from crystallographic structure simulation for ComfyUI."
+version = "1.1.0"
 license = { text = "MIT" }
 dependencies = []
 
 [project.urls]
-Repository = "https://github.com"
+Repository = "https://github.com/Vslav/ComfyUI-CrystallographicGrain"
 
 [tool.comfy]
 PublisherId = "Vslav"

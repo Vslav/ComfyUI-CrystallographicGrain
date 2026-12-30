@@ -1,1 +1,1 @@
-# No external dependencies required (uses built-in PyTorch)
+# No external dependencies required (uses ComfyUI's built-in PyTorch).
