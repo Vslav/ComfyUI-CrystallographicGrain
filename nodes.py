@@ -81,6 +81,17 @@ PRESETS = {
 PRESET_NAMES = list(PRESETS.keys())
 
 
+def _get_compute_device(fallback: torch.device) -> torch.device:
+    """Use ComfyUI's active GPU device even when input IMAGE tensors reside on CPU."""
+    try:
+        import comfy.model_management as mm
+        return mm.get_torch_device()
+    except Exception:
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        return fallback
+
+
 def _select_chunk_size(height: int, width: int) -> int:
     """Pick a VRAM-safe frame chunk size based on per-frame pixel count."""
     pixels = height * width
@@ -206,7 +217,7 @@ class CrystallographicFilmGrain:
                 }),
                 "channel_correlation": ("FLOAT", {
                     "default": 0.82, "min": 0.0, "max": 1.0, "step": 0.01,
-                    "tooltip": "Probability that RGB channels share the same crystal germs (Custom preset only).",
+                    "tooltip": "Inter-channel correlation of crystal germs (1.0 = identical layout across RGB, 0.0 = independent).",
                 }),
                 "grain_colorfulness": ("FLOAT", {
                     "default": 0.35, "min": 0.0, "max": 1.0, "step": 0.01,
@@ -236,6 +247,7 @@ class CrystallographicFilmGrain:
     FUNCTION = "apply_grain"
     CATEGORY = "image/postprocessing"
 
+    @torch.no_grad()
     def apply_grain(
         self,
         image: torch.Tensor,
@@ -266,7 +278,8 @@ class CrystallographicFilmGrain:
         if strength <= 0.0 or layers <= 0:
             return (image,)
 
-        dev = image.device
+        out_dev = image.device
+        dev = _get_compute_device(out_dev)
         orig_dtype = image.dtype
         b, h, w, total_c = image.shape
         has_alpha = total_c > 3
@@ -280,11 +293,16 @@ class CrystallographicFilmGrain:
         safe_seed = int(seed) & 0x7FFFFFFFFFFFFFFF
         cpu_gen = torch.Generator(device="cpu").manual_seed(safe_seed)
 
-        # Pre-sample crystal footprints once and reuse across all video chunks.
+        # Pre-sample crystal footprints and grouped conv weights once for all chunks.
         crystals = []
         for _ in range(layers):
             crystal_cpu, area = sample_crystal(effective_grain_size, size_variability, cpu_gen)
-            crystals.append((crystal_cpu.to(device=dev), area))
+            pad = crystal_cpu.shape[0] // 2
+            if pad > 0:
+                weight = crystal_cpu.view(1, 1, crystal_cpu.shape[0], crystal_cpu.shape[1]).repeat(c, 1, 1, 1).to(device=dev).contiguous()
+                crystals.append((weight, pad, area, None))
+            else:
+                crystals.append((None, 0, area, float(crystal_cpu[0, 0].item())))
 
         # PyTorch MPS backends may lack torch.poisson; fall back to CPU RNG when needed.
         rng_dev = torch.device("cpu") if dev.type == "mps" else dev
@@ -292,7 +310,10 @@ class CrystallographicFilmGrain:
 
         # Scale-invariant Boolean germ mass: Lambda = -ln(1 - f).
         germ_mass = -math.log(max(1.0 - filling, 1e-5))
-        use_color_indep = c > 1 and channel_correlation < 1.0
+        corr = float(max(min(channel_correlation, 1.0), 0.0)) if c > 1 else 1.0
+        use_shared = corr > 0.0
+        use_indep = c > 1 and corr < 1.0
+
         luma_weights = torch.tensor([0.2126, 0.7152, 0.0722], dtype=torch.float32, device=dev).view(1, 3, 1, 1)
         soft_sigma = min(softness * 1.8 * scale_factor, 3.0) if softness > 0.0 else 0.0
 
@@ -304,7 +325,6 @@ class CrystallographicFilmGrain:
             end = min(start + chunk_size, b)
             cur_b = end - start
 
-            # Deterministic per-chunk seed gives independent fresh grain on every frame.
             chunk_seed = (safe_seed + start * 1000003) & 0x7FFFFFFFFFFFFFFF
             rand_gen.manual_seed(chunk_seed)
 
@@ -312,43 +332,44 @@ class CrystallographicFilmGrain:
             rgb = chunk[..., :3] if has_alpha else chunk
             extra_channels = chunk[..., 3:] if has_alpha else None
 
-            linear_img = rgb.to(torch.float32).clamp(0.0, 1.0).pow(gamma).permute(0, 3, 1, 2).contiguous()
+            # Transfer only the active chunk to GPU and compute in float32 linear space.
+            linear_img = rgb.to(device=dev, dtype=torch.float32).clamp(0.0, 1.0).pow(gamma).permute(0, 3, 1, 2).contiguous()
             accum = torch.zeros_like(linear_img)
-            per_layer_cap = linear_img / float(layers)
 
-            rate_shared = torch.empty((cur_b, 1, h, w), dtype=torch.float32, device=rng_dev)
-            rate_indep = torch.empty((cur_b, c, h, w), dtype=torch.float32, device=rng_dev) if use_color_indep else None
+            rate_shared = torch.empty((cur_b, 1, h, w), dtype=torch.float32, device=rng_dev) if use_shared else None
+            rate_indep = torch.empty((cur_b, c, h, w), dtype=torch.float32, device=rng_dev) if use_indep else None
 
-            for crystal, area in crystals:
+            for weight, pad, area, scalar_w in crystals:
                 lambda_k = germ_mass / max(area, 1e-6)
-                layer_budget = (linear_img - accum).clamp(min=0.0).minimum(per_layer_cap)
 
-                rate_shared.fill_(lambda_k)
-                shared_counts = torch.poisson(rate_shared, generator=rand_gen)
-
-                if use_color_indep:
-                    rate_indep.fill_(lambda_k)
-                    indep_counts = torch.poisson(rate_indep, generator=rand_gen)
-                    mix_mask = torch.rand((cur_b, 1, h, w), generator=rand_gen, device=rng_dev) < channel_correlation
-                    counts = torch.where(mix_mask, shared_counts, indep_counts)
+                # Exact Poisson thinning: S ~ Poisson(rho * lambda), I_c ~ Poisson((1 - rho) * lambda)
+                # gives exact marginal Poisson(lambda) and exact inter-channel correlation rho.
+                if use_shared:
+                    rate_shared.fill_(lambda_k * corr)
+                    shared_counts = torch.poisson(rate_shared, generator=rand_gen)
+                    if use_indep:
+                        rate_indep.fill_(lambda_k * (1.0 - corr))
+                        counts = shared_counts + torch.poisson(rate_indep, generator=rand_gen)
+                    else:
+                        counts = shared_counts.expand(cur_b, c, h, w)
                 else:
-                    counts = shared_counts.expand(cur_b, c, h, w)
+                    rate_indep.fill_(lambda_k)
+                    counts = torch.poisson(rate_indep, generator=rand_gen)
 
                 if rng_dev != dev:
                     counts = counts.to(device=dev)
 
-                seeds = counts * layer_budget
+                # Scaling by 1/layers cancels out identically in exposure compensation below.
+                seeds = counts * linear_img
 
-                pad = crystal.shape[0] // 2
                 if pad > 0:
                     pad_mode = "reflect" if (pad < h and pad < w) else "replicate"
                     padded = F.pad(seeds, (pad, pad, pad, pad), mode=pad_mode)
-                    weight = crystal.view(1, 1, crystal.shape[0], crystal.shape[1]).repeat(c, 1, 1, 1)
                     grown = F.conv2d(padded, weight, groups=c)
                 else:
-                    grown = seeds * crystal[0, 0]
+                    grown = seeds * scalar_w
 
-                accum.add_(torch.minimum(grown, layer_budget))
+                accum.add_(torch.minimum(grown, linear_img))
 
             # Per-frame exposure compensation.
             mean_in = linear_img.mean(dim=(1, 2, 3), keepdim=True)
@@ -384,7 +405,7 @@ class CrystallographicFilmGrain:
                 blend.mul_(m_chunk.clamp(0.0, 1.0))
 
             final_linear = (linear_img + blend * delta).clamp(0.0, 1.0)
-            out_rgb = final_linear.pow(1.0 / gamma).permute(0, 2, 3, 1)
+            out_rgb = final_linear.pow(1.0 / gamma).permute(0, 2, 3, 1).to(device=out_dev)
 
             if extra_channels is not None:
                 out_chunk = torch.cat([out_rgb, extra_channels.to(torch.float32)], dim=-1)
