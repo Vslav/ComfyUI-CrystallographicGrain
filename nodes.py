@@ -172,11 +172,11 @@ class CrystallographicFilmGrain:
                     "tooltip": "Select a film stock preset, or choose 'Custom' to use the manual emulsion sliders below. Strength, reference_resolution, gamma, seed, and mask always apply.",
                 }),
                 "strength": ("FLOAT", {
-                    "default": 0.40, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "default": 1.00, "min": 0.0, "max": 1.0, "step": 0.01,
                     "tooltip": "Blend strength between the original image and the grained result.",
                 }),
                 "reference_resolution": ("INT", {
-                    "default": 1024, "min": 0, "max": 8192, "step": 64,
+                    "default": 2048, "min": 0, "max": 8192, "step": 64,
                     "tooltip": "Target max(width, height) used to keep grain scale resolution-independent. Set to 0 for fixed pixel size.",
                 }),
                 "filling": ("FLOAT", {
