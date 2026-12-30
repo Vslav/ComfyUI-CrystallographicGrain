@@ -3,6 +3,7 @@
 # https://eng.aurelienpierre.com/2022/02/color-saturation-control-for-the-21th-century/
 # Adapted to PyTorch from the MIT-licensed darktable / vkdt reference (dtucs.glsl).
 
+import io
 import math
 import torch
 import torch.nn.functional as F
@@ -12,12 +13,12 @@ _L_NUM = 2.098883786377
 _L_HALF = 1.12426773749357
 _L_EXP = 0.631651345306265
 _L_INV_EXP = 1.5831518565279648
-_L_WHITE = _L_NUM / (1.0 + _L_HALF)  # Y = 1.0 -> ~0.98805235
+_L_WHITE = _L_NUM / (1.0 + _L_HALF)
 
 _C_SCALE = 15.932993652962535
 _C_L_EXP = 0.6523997524738018
 _C_M2_EXP = 0.6007557017508491
-_C_INV_EXP = 0.8322850678616855  # 1 / (2 * 0.6007557017508491)
+_C_INV_EXP = 0.8322850678616855
 _B_EXP = 1.33654221029386
 
 _UV_FACTORS_U = 1.39656225667
@@ -25,9 +26,23 @@ _UV_FACTORS_V = 1.4513954287
 _UV_HALF_U = 1.49217352929
 _UV_HALF_V = 1.52488637914
 
-# D65 white point chromaticity fallback for pure black / neutral pixels.
 _D65_X = 0.3127266
 _D65_Y = 0.3290231
+
+# Lightweight PNG preview cache (first frame, max 512 px) for instant browser-side grading.
+_PREVIEW_CACHE: dict[str, bytes] = {}
+_MAX_PREVIEW_CACHE = 16
+
+
+def _get_compute_device(fallback: torch.device) -> torch.device:
+    """Use ComfyUI's active GPU device even when input IMAGE tensors reside on CPU."""
+    try:
+        import comfy.model_management as mm
+        return mm.get_torch_device()
+    except Exception:
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        return fallback
 
 
 def _select_chunk_size(height: int, width: int) -> int:
@@ -39,6 +54,41 @@ def _select_chunk_size(height: int, width: int) -> int:
     if pixels > 500_000:
         return 4
     return 8
+
+
+def _store_preview_image(unique_id: str | None, image: torch.Tensor) -> None:
+    if not unique_id or image.shape[-1] < 3:
+        return
+    try:
+        import numpy as np
+        from PIL import Image
+
+        frame = image[0, ..., :3].detach().to(device="cpu", dtype=torch.float32).clamp(0.0, 1.0)
+        arr = (frame.numpy() * 255.0 + 0.5).astype(np.uint8)
+        pil_img = Image.fromarray(arr, mode="RGB")
+
+        max_dim = 512
+        w, h = pil_img.size
+        if max(w, h) > max_dim:
+            scale = max_dim / float(max(w, h))
+            pil_img = pil_img.resize((max(int(w * scale), 1), max(int(h * scale), 1)), Image.BILINEAR)
+
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+
+        key = str(unique_id)
+        if key in _PREVIEW_CACHE:
+            del _PREVIEW_CACHE[key]
+        _PREVIEW_CACHE[key] = buf.getvalue()
+        while len(_PREVIEW_CACHE) > _MAX_PREVIEW_CACHE:
+            oldest = next(iter(_PREVIEW_CACHE))
+            del _PREVIEW_CACHE[oldest]
+
+        from server import PromptServer
+        if getattr(PromptServer, "instance", None) is not None:
+            PromptServer.instance.send_sync("dtucs.source_updated", {"node_id": key})
+    except Exception:
+        pass
 
 
 def _srgb_to_linear(x: torch.Tensor) -> torch.Tensor:
@@ -90,7 +140,6 @@ def _xyy_to_dtucs_jch(
     cx: torch.Tensor, cy: torch.Tensor, y_val: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Convert CIE xyY (D65) to darktable Uniform Color Space JCH."""
-    # Forward projective transform M1 (expanded from column-major GLSL mat3).
     u_num = -0.783941002840055 * cx + 0.277512987809202 * cy + 0.153836578598858
     v_num = 0.745273540913283 * cx - 0.205375866083878 * cy - 0.165478376301988
     denom = (0.318707282433486 * cx + 2.16743692732158 * cy + 0.291320554395942).clamp(min=1e-6)
@@ -101,7 +150,6 @@ def _xyy_to_dtucs_jch(
     u_star = _UV_FACTORS_U * u / (u.abs() + _UV_HALF_U)
     v_star = _UV_FACTORS_V * v / (v.abs() + _UV_HALF_V)
 
-    # Forward rotation/shear M2 (expanded from column-major GLSL mat2).
     up = -1.124983854323892 * u_star - 0.980483721769325 * v_star
     vp = 1.86323315098672 * u_star + 1.971853092390862 * v_star
 
@@ -122,13 +170,11 @@ def _dtucs_jch_to_xyy(
     valid_l = l_star > 1e-7
     denom_c = (_C_SCALE * l_star.clamp(min=1e-7).pow(_C_L_EXP)).clamp(min=1e-7)
     m_raw = (c_val.clamp(min=0.0) * _L_WHITE / denom_c).clamp(min=0.0).pow(_C_INV_EXP)
-    # 0.15 keeps all sRGB primaries (including pure blue M ~= 0.060) intact while staying well below the pole.
     m_val = torch.where(valid_l, m_raw.clamp(0.0, 0.15), torch.zeros_like(m_raw))
 
     up = m_val * torch.cos(h_val)
     vp = m_val * torch.sin(h_val)
 
-    # Inverse rotation/shear M1 (expanded from column-major GLSL mat2).
     u_star = -5.037522385190711 * up - 2.504856328185843 * vp
     v_star = 4.760029407436461 * up + 2.874012963239247 * vp
 
@@ -137,7 +183,6 @@ def _dtucs_jch_to_xyy(
     u = -_UV_HALF_U * u_star / u_den
     v = -_UV_HALF_V * v_star / v_den
 
-    # Inverse projective transform M2 (expanded from column-major GLSL mat3).
     x_num = 0.167171472114775 * u + 0.141299802443708 * v - 0.00801531300850582
     y_num = -0.150959086409163 * u - 0.155185060382272 * v - 0.00843312433578007
     z_den = 0.940254742367256 * u + v - 0.0256325967652889
@@ -167,7 +212,6 @@ def _hsb_to_jch(
 
 
 def _compress_gamut_preserve_luma(rgb_lin: torch.Tensor) -> torch.Tensor:
-    """Desaturate negative out-of-gamut channels toward luminance Y to avoid hue shifts."""
     min_c = rgb_lin.amin(dim=1, keepdim=True)
     y_l = (
         0.2126729 * rgb_lin[:, 0:1]
@@ -228,12 +272,16 @@ class PerceptualColorBalanceDtUCS:
                     "tooltip": "Optional mask controlling where color adjustments are applied (white = adjusted, black = original).",
                 }),
             },
+            "hidden": {
+                "unique_id": "UNIQUE_ID",
+            },
         }
 
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "apply"
     CATEGORY = "image/postprocessing"
 
+    @torch.no_grad()
     def apply(
         self,
         image: torch.Tensor,
@@ -247,7 +295,11 @@ class PerceptualColorBalanceDtUCS:
         hue_shift: float,
         gamut_compress: bool,
         mask: torch.Tensor | None = None,
+        unique_id: str | None = None,
     ):
+        # Always cache a small preview copy before the neutral early return so live grading works immediately.
+        _store_preview_image(unique_id, image)
+
         is_neutral = (
             saturation == 0.0
             and chroma == 0.0
@@ -261,7 +313,8 @@ class PerceptualColorBalanceDtUCS:
         if is_neutral or image.shape[-1] < 3:
             return (image,)
 
-        dev = image.device
+        out_dev = image.device
+        dev = _get_compute_device(out_dev)
         orig_dtype = image.dtype
         b, h, w, total_c = image.shape
         has_alpha = total_c > 3
@@ -275,20 +328,18 @@ class PerceptualColorBalanceDtUCS:
             cur_b = end - start
 
             chunk = image[start:end]
-            rgb_srgb = chunk[..., :3].to(torch.float32).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
+            rgb_srgb = chunk[..., :3].to(device=dev, dtype=torch.float32).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
             extra_channels = chunk[..., 3:] if has_alpha else None
 
             rgb_lin = _srgb_to_linear(rgb_srgb)
             cx, cy, y_val = _linear_srgb_to_xyy(rgb_lin)
             j_val, c_val, h_val = _xyy_to_dtucs_jch(cx, cy, y_val)
 
-            # Apply chroma and hue shift in JCH (constant lightness).
             if chroma != 0.0:
                 c_val = c_val * max(1.0 + chroma, 0.0)
             if hue_shift != 0.0:
                 h_val = h_val + hue_rad
 
-            # Switch to orthogonal HSB basis for true perceptual saturation & brilliance.
             h_val, s_val, b_val = _jch_to_hsb(j_val, c_val, h_val)
 
             if vibrance != 0.0:
@@ -320,7 +371,6 @@ class PerceptualColorBalanceDtUCS:
             else:
                 rgb_lin_out = rgb_lin_out.clamp(0.0, 1.0)
 
-            # Preserve exact pure blacks (avoiding any numerical noise near Y = 0).
             is_black = y_val <= 1e-7
             rgb_lin_out = torch.where(is_black.expand_as(rgb_lin_out), torch.zeros_like(rgb_lin_out), rgb_lin_out)
 
@@ -337,7 +387,7 @@ class PerceptualColorBalanceDtUCS:
                     m_chunk = F.interpolate(m_chunk, size=(h, w), mode="bilinear", align_corners=False)
                 rgb_out = (rgb_srgb + m_chunk.clamp(0.0, 1.0) * (rgb_out - rgb_srgb)).clamp(0.0, 1.0)
 
-            out_rgb = rgb_out.permute(0, 2, 3, 1)
+            out_rgb = rgb_out.permute(0, 2, 3, 1).to(device=out_dev)
             if extra_channels is not None:
                 out_chunk = torch.cat([out_rgb, extra_channels.to(torch.float32)], dim=-1)
             else:
@@ -346,6 +396,26 @@ class PerceptualColorBalanceDtUCS:
             out_chunks.append(out_chunk.to(dtype=orig_dtype))
 
         return (torch.cat(out_chunks, dim=0),)
+
+
+try:
+    from aiohttp import web
+    from server import PromptServer
+
+    if getattr(PromptServer, "instance", None) is not None:
+        @PromptServer.instance.routes.get("/dtucs/source/{node_id}")
+        async def get_dtucs_preview_source(request):
+            node_id = request.match_info.get("node_id", "")
+            data = _PREVIEW_CACHE.get(str(node_id))
+            if data is None:
+                return web.Response(status=404, text="Preview not cached yet. Run once to load.")
+            return web.Response(
+                body=data,
+                content_type="image/png",
+                headers={"Cache-Control": "no-store"},
+            )
+except Exception:
+    pass
 
 
 NODE_CLASS_MAPPINGS = {
