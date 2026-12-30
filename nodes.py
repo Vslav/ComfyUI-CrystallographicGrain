@@ -383,6 +383,18 @@ class CrystallographicFilmGrain:
         return (out.to(dtype=orig_dtype),)
 
 
+# Expose presets to the frontend extension so values have a single source of truth.
+try:
+    from aiohttp import web
+    from server import PromptServer
+
+    if getattr(PromptServer, "instance", None) is not None:
+        @PromptServer.instance.routes.get("/crystallographic_grain/presets")
+        async def get_crystallographic_grain_presets(_request):
+            return web.json_response(PRESETS)
+except Exception:
+    pass
+    
 NODE_CLASS_MAPPINGS = {
     "CrystallographicFilmGrain": CrystallographicFilmGrain,
 }
