@@ -3,22 +3,24 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![ComfyUI](https://img.shields.io/badge/ComfyUI-Custom%20Node-green.svg)](https://github.com/comfyanonymous/ComfyUI)
 
-A physically-based, scale-invariant photographic film grain synthesis package for **ComfyUI**, powered by **PyTorch** (GPU-accelerated with CPU/MPS fallback).
+A physically-based, scale-invariant photographic film grain synthesis and signal pre-cleaning toolkit for **ComfyUI**, powered purely by **PyTorch** (GPU-accelerated with CPU/MPS fallback and zero external dependencies).
 
-Instead of overlaying Gaussian/Poisson digital noise or static scanned grain textures, the main node simulates the stochastic crystallographic structure of a silver halide ($\text{AgX}$) emulsion as a multi-layered stack of polygonal crystals that capture and deplete light sequentially.
-
-Includes an optional modular **`Film Pre-Clean (Degrain)`** node to strip high-frequency AI/ISO micro-noise before adding film grain.
+Included nodes (all under **`image/postprocessing`**):
+1. **`Crystallographic Film Grain`** — multi-layer silver halide ($\text{AgX}$) crystallographic grain synthesis with live film stock presets.
+2. **`Film Pre-Clean (Degrain)`** — modular pre-cleaner with automatic FFT periodic grid suppression, edge-adjacent de-ringing, and luminance-guided YCbCr denoising.
+3. **`Film Artifact Inspector`** — diagnostic visualizer for FFT spectra, detected periodic spikes, high-pass edges/halos, and chroma channels.
 
 ---
 
 ## Features
 
-- **Built-in Film Stock Presets with Live UI Sync:** Ready-to-use profiles from fine-grain 35mm ISO 100 and Portra-style color negative to Tri-X B&W, 16mm cinema, and Super 8. Selecting a preset updates all emulsion sliders live; editing any slider automatically switches to `Custom`.
-- **Scale-Invariant Poisson Seeding:** Uses continuous Poisson germ seeding ($\lambda_k = -\ln(1 - f) / A$) and 4×4 sub-pixel anti-aliased polygonal footprints so grain stays visually consistent across resolutions.
-- **Perceptual Tonal Response:** Peaks naturally in midtones while protecting both deep shadows (no dark-crush digital noise) and bright highlights.
-- **Optical Emulsion Diffusion:** Applies subtle, resolution-scaled Gaussian softening strictly to the grain residual so the underlying image stays sharp.
-- **Modular Pre-Clean (Degrain) Node:** Fast, memory-friendly Rec.709 YCbCr edge-preserving bilateral filter designed for the classic VFX pipeline: `Degrain → Color Grade / Halation → Film Grain`.
-- **Batch, RGBA & Mask Support:** Full batch support, optional spatial `MASK` inputs, preserved alpha channels, and zero external dependencies.
+- **Physically-Based Emulsion Simulation:** Models sequential light capture and depletion across stacked layers of polygonal silver halide crystals instead of overlaying flat Gaussian/Poisson noise.
+- **Built-in Film Stock Presets with Live UI Sync:** Selecting a preset updates all emulsion sliders immediately; tweaking any emulsion slider automatically switches the dropdown to `Custom`.
+- **Scale-Invariant Poisson Seeding:** Continuous Poisson germ seeding ($\lambda_k = -\ln(1 - f) / A$) and 4×4 sub-pixel anti-aliased polygonal kernels keep grain scale consistent from previews to 4K/8K renders.
+- **Perceptual Tonal Curve & Optical Softness:** Midtone-peaked grain weighting protects both deep shadows and highlights, while resolution-scaled Gaussian diffusion softens *only* the grain residual so image details remain crisp.
+- **Automatic FFT Grid & Checkerboard Removal:** Detects isolated periodic spikes (e.g., 2×2 / 4×4 / 8×8 VAE or upsampling grids) on a Tukey-windowed spectrum and smoothly damps amplitudes down to the local spectral floor while preserving phase (no Gibbs ringing).
+- **Edge-Preserving Degrain & De-Ringing:** Low-VRAM chunked Rec.709 YCbCr bilateral denoising plus edge-adjacent halo suppression designed for the classic VFX pipeline: `Degrain → Color Grade / Halation → Film Grain`.
+- **Batch, RGBA & Mask Support:** Full batch support, optional spatial `MASK` inputs, preserved alpha channels, and zero extra Python packages.
 
 ---
 
@@ -43,7 +45,7 @@ Includes an optional modular **`Film Pre-Clean (Degrain)`** node to strip high-f
    ```
 3. Restart **ComfyUI**.
 
-*No external Python packages are required; both nodes use ComfyUI's built-in `torch` environment.*
+*No external Python packages are required; all nodes use ComfyUI's built-in `torch` environment.*
 
 ---
 
@@ -54,12 +56,11 @@ Includes an optional modular **`Film Pre-Clean (Degrain)`** node to strip high-f
   ```bash
   git pull
   ```
+- Restart **ComfyUI** (and press **`Ctrl + Shift + R`** if frontend preset JS needs a cache refresh).
 
 ---
 
-## Nodes
-
-Both nodes are located under **`image/postprocessing`**.
+## Nodes Reference
 
 ### 1. `Crystallographic Film Grain`
 
@@ -67,7 +68,7 @@ Both nodes are located under **`image/postprocessing`**.
 | :--- | :---: | :---: | :---: | :--- |
 | **`image`** | `IMAGE` | — | — | Input image or batch of images (RGB, grayscale, or RGBA; alpha is preserved). |
 | **`mask`** *(optional)* | `MASK` | `None` | `0.0 – 1.0` | Spatial mask controlling grain placement (automatically resized if needed). |
-| **`preset`** | `ENUM` | `35mm Color Neg (Portra style)` | — | Film stock preset. Updates all emulsion sliders live. Adjusting any emulsion slider switches back to **`Custom`**. |
+| **`preset`** | `ENUM` | `35mm Color Neg (Portra style)` | — | Film stock preset. Updates all emulsion sliders live; editing any emulsion slider switches to **`Custom`**. |
 | **`strength`** | `FLOAT` | `1.00` | `0.00 – 1.00` | **Blend Strength:** Mixes the grain residual with the original image in linear space. |
 | **`reference_resolution`** | `INT` | `2048` | `0 – 8192` | **Scale Reference:** Target `max(width, height)` for resolution-independent grain scaling. Set to `0` for fixed pixel sizing. |
 | **`filling`** | `FLOAT` | `0.32` | `0.05 – 0.85` | **Surface Filling Ratio ($f$):** Fraction of each layer covered by $\text{AgX}$ crystals. |
@@ -100,27 +101,59 @@ Calibrated at `reference_resolution = 2048` and `strength = 1.00`:
 
 ### 2. `Film Pre-Clean (Degrain)` *(Optional Helper)*
 
-Use before **`Crystallographic Film Grain`** on AI-generated or high-ISO images containing residual pixel/chroma noise. Because it is a separate node, ComfyUI caches its output so you can switch grain presets and seeds instantaneously.
+Connect before **`Crystallographic Film Grain`** on AI-generated or high-ISO images containing periodic VAE/upsampler grids, chroma speckle, pixel noise, or overshoot halos. Because it is a separate node, ComfyUI caches its output so you can tweak grain presets and seeds instantaneously.
 
 | Parameter | Type | Default | Range | Description |
 | :--- | :---: | :---: | :---: | :--- |
-| **`image`** | `IMAGE` | — | — | Input image or batch of images (RGB, grayscale, or RGBA; alpha is preserved). |
+| **`image`** | `IMAGE` | — | — | Input image or video frame batch (RGB, grayscale, or RGBA; alpha is preserved). |
 | **`mask`** *(optional)* | `MASK` | `None` | `0.0 – 1.0` | Spatial mask controlling where pre-cleaning is applied. |
-| **`chroma_denoise`** | `FLOAT` | `0.50` | `0.00 – 1.00` | Luminance-guided bilateral smoothing for `Cb`/`Cr` channels to remove color speckle without color bleeding. |
+| **`grid_suppress`** | `FLOAT` | `0.00` | `0.00 – 1.00` | Automatic FFT notch suppression for periodic checkerboard / VAE grid spikes. Preserves Fourier phase to avoid ringing. |
+| **`fft_sensitivity`** | `FLOAT` | `0.50` | `0.00 – 1.00` | Detection sensitivity for periodic FFT spikes (higher catches fainter lattices). |
+| **`chroma_denoise`** | `FLOAT` | `0.50` | `0.00 – 1.00` | Luminance-guided bilateral smoothing for `Cb`/`Cr` channels to remove color speckle without bleeding. *(Recommended `0.40–0.65` for natural portraits; up to `1.00` for noisy AI outputs.)* |
 | **`luma_denoise`** | `FLOAT` | `0.25` | `0.00 – 1.00` | Gentle edge-preserving smoothing for fine luminance micro-noise. |
-| **`edge_protect`** | `FLOAT` | `0.70` | `0.00 – 1.00` | Higher values strictly preserve pores, hair strands, eyelashes, and crisp edges. |
+| **`deringing`** | `FLOAT` | `0.00` | `0.00 – 1.00` | Suppresses 1–3 px overshoot halos/ringing adjacent to high-contrast edges without blurring the edges themselves. |
+| **`edge_protect`** | `FLOAT` | `0.70` | `0.00 – 1.00` | Higher values strictly preserve pores, hair strands, eyelashes, text, and crisp edges. |
 | **`radius`** | `INT` | `2` | `1 – 4` | Filter window radius in pixels (`1` = 3×3 micro-noise, `2` = 5×5 default). |
 
-**Recommended AI Workflow:**
+*Note: For severe diagonal aliasing / jaggies, a spatial filter at native resolution can only soften micro-steps slightly; the best fix remains 2×/4× AI upscaling followed by Lanczos downscaling.*
+
+---
+
+### 3. `Film Artifact Inspector` *(Diagnostic)*
+
+Lightweight preview node to inspect artifacts before and after **`Film Pre-Clean (Degrain)`**.
+
+| Parameter | Type | Default | Range | Description |
+| :--- | :---: | :---: | :---: | :--- |
+| **`image`** | `IMAGE` | — | — | Input image to analyze. |
+| **`mode`** | `ENUM` | `FFT Spikes Detected` | — | `FFT Spikes Detected` (red overlay matching `Pre-Clean`), `FFT Spectrum (Luma)`, `FFT Spectrum (Chroma Cr)`, `High-Pass (1px)`, `High-Pass (2px)`, `Channel: Blue`, `Channel: Cb`, `Channel: Cr`. |
+| **`fft_sensitivity`** | `FLOAT` | `0.50` | `0.00 – 1.00` | Match with `Film Pre-Clean`'s `fft_sensitivity` to preview the exact spikes being removed. |
+| **`highpass_gain`** | `FLOAT` | `6.0` | `1.0 – 20.0` | Contrast amplification for High-Pass modes. |
+
+*Note: FFT preview modes min-max normalize each image's log-magnitude independently; after removing strong grid spikes, the remaining natural spectrum will appear relatively brighter/softer.*
+
+---
+
+## Recommended AI Workflow
+
 ```text
-[AI Image] → [Film Pre-Clean (Degrain)] → [Color Grade / LUT] → [Crystallographic Film Grain]
+[AI Image] ──→ [Film Artifact Inspector]  (diagnose spikes / halos)
+    │
+    └──→ [Film Pre-Clean (Degrain)] ──→ [Film Artifact Inspector]  (verify cleanup)
+                │
+                └──→ [Color Grade / LUT] ──→ [Crystallographic Film Grain] ──→ [Save Image]
 ```
+
+## Notes on Video & Color Spaces
+
+- **sRGB focus:** All nodes are calibrated for standard ComfyUI **sRGB `[0, 1]`** tensors (Rec.709 luminance weights). Scene-referred linear HDR / ACEScg (`> 1.0`) or Log footage should be converted or graded in sRGB first.
+- **Video batches:** Each frame receives an independent grain pattern (no frozen grain). `Film Pre-Clean` processes frames in small chunks (`1–2` frames at a time) to avoid VRAM OOM on longer clips.
 
 ---
 
 ## Credits & Scientific Reference
 
-This implementation is based on the mathematical model published by **Aurélien Pierre**:
+The film grain synthesis model is based on the research published by **Aurélien Pierre**:
 - [Stochastic photographic grain synthesis from crystallographic structure simulation](https://eng.aurelienpierre.com/2023/07/stochastic-photographic-grain-synthesis-from-crystallographic-structure-simulation/)
 
 ---

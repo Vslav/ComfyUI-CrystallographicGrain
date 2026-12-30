@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-crystallographic-grain"
-description = "Physically-based photographic film grain synthesis, signal pre-cleaning (FFT grid, de-ringing, YCbCr degrain), and artifact inspector nodes for ComfyUI."
-version = "1.4.0"
+description = "Physically-based photographic film grain synthesis, signal pre-cleaning (FFT grid notch, de-ringing, YCbCr degrain), and artifact inspector nodes for ComfyUI."
+version = "1.4.1"
 license = { text = "MIT" }
 dependencies = []
 
