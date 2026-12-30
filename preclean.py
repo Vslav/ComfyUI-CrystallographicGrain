@@ -98,7 +98,15 @@ def compute_fft_spike_mask(
     # Higher sensitivity lowers the sigma threshold to detect fainter periodic lattices.
     k_sigma = 6.5 - 3.0 * max(min(sensitivity, 1.0), 0.0)
     raw_mask = ((excess - (mu + k_sigma * sd)) / (sd * 1.5).clamp(min=1e-4)).clamp(0.0, 1.0)
-    spike_mask = blur_2d_separable(raw_mask * hf_zone, sigma=1.2).clamp(0.0, 1.0)
+    raw_mask = raw_mask * hf_zone
+    # Dilate and feather without crushing isolated spike centers (plain blur dropped 1px peaks from 1.0 to ~0.11).
+    dilated = F.max_pool2d(
+        F.pad(raw_mask, (1, 1, 1, 1), mode="replicate"),
+        kernel_size=3,
+        stride=1,
+    )
+    feathered = blur_2d_separable(dilated, sigma=1.0)
+    spike_mask = torch.maximum(raw_mask, feathered).clamp(0.0, 1.0)
 
     return spike_mask.to(dev), log_mag.to(dev), baseline.to(dev), win_rms
 
