@@ -5,6 +5,81 @@ import torch.nn.functional as F
 MAX_KERNEL_RADIUS = 32
 SUBPIXEL_SAMPLES = 4
 
+# Peak of y^0.75 * (1 - y)^1.05 at y = 0.75 / 1.80 ~= 0.417.
+_TONAL_EXP_LOW = 0.75
+_TONAL_EXP_HIGH = 1.05
+_TONAL_PEAK_Y = _TONAL_EXP_LOW / (_TONAL_EXP_LOW + _TONAL_EXP_HIGH)
+_TONAL_PEAK_VAL = (_TONAL_PEAK_Y ** _TONAL_EXP_LOW) * ((1.0 - _TONAL_PEAK_Y) ** _TONAL_EXP_HIGH)
+
+PRESETS = {
+    "Custom": None,
+    "35mm Fine (ISO 100)": {
+        "filling": 0.35,
+        "grain_size": 0.9,
+        "layers": 75,
+        "size_variability": 0.20,
+        "channel_correlation": 0.90,
+        "grain_colorfulness": 0.20,
+        "softness": 0.30,
+    },
+    "35mm Color Neg (Portra style)": {
+        "filling": 0.32,
+        "grain_size": 1.3,
+        "layers": 60,
+        "size_variability": 0.30,
+        "channel_correlation": 0.82,
+        "grain_colorfulness": 0.35,
+        "softness": 0.35,
+    },
+    "35mm Classic (ISO 400)": {
+        "filling": 0.30,
+        "grain_size": 1.5,
+        "layers": 50,
+        "size_variability": 0.35,
+        "channel_correlation": 0.80,
+        "grain_colorfulness": 0.35,
+        "softness": 0.35,
+    },
+    "35mm B&W (Tri-X style)": {
+        "filling": 0.25,
+        "grain_size": 1.8,
+        "layers": 40,
+        "size_variability": 0.55,
+        "channel_correlation": 1.00,
+        "grain_colorfulness": 0.00,
+        "softness": 0.30,
+    },
+    "35mm Pushed (ISO 1600)": {
+        "filling": 0.25,
+        "grain_size": 2.4,
+        "layers": 35,
+        "size_variability": 0.45,
+        "channel_correlation": 0.78,
+        "grain_colorfulness": 0.40,
+        "softness": 0.40,
+    },
+    "16mm Cinema": {
+        "filling": 0.25,
+        "grain_size": 2.8,
+        "layers": 35,
+        "size_variability": 0.45,
+        "channel_correlation": 0.78,
+        "grain_colorfulness": 0.40,
+        "softness": 0.45,
+    },
+    "Super 8 / Vintage": {
+        "filling": 0.22,
+        "grain_size": 4.2,
+        "layers": 28,
+        "size_variability": 0.65,
+        "channel_correlation": 0.70,
+        "grain_colorfulness": 0.50,
+        "softness": 0.50,
+    },
+}
+
+PRESET_NAMES = list(PRESETS.keys())
+
 
 def build_antialiased_polygon(radius: float, sides: float, angle: float) -> tuple[torch.Tensor, float]:
     """Build a sub-pixel anti-aliased regular n-gon kernel on CPU.
@@ -18,8 +93,7 @@ def build_antialiased_polygon(radius: float, sides: float, angle: float) -> tupl
     half_dim = min(max(int(math.ceil(radius + 0.5)), 0), MAX_KERNEL_RADIUS)
 
     if half_dim == 0 and radius < 0.25:
-        kernel = torch.tensor([[analytic_area]], dtype=torch.float32)
-        return kernel, analytic_area
+        return torch.tensor([[analytic_area]], dtype=torch.float32), analytic_area
 
     # Uniform sub-pixel grid for anti-aliased edges and sub-pixel crystals.
     offsets = (torch.arange(SUBPIXEL_SAMPLES, dtype=torch.float32) + 0.5) / SUBPIXEL_SAMPLES - 0.5
@@ -63,43 +137,75 @@ def sample_crystal(mean_px: float, sigma_log: float, gen: torch.Generator) -> tu
     return build_antialiased_polygon(radius, sides, angle)
 
 
+def apply_separable_gaussian(tensor: torch.Tensor, sigma: float) -> torch.Tensor:
+    """Apply a fast separable 2D Gaussian blur to simulate optical emulsion diffusion."""
+    if sigma < 0.15:
+        return tensor
+
+    radius = min(max(int(math.ceil(sigma * 3.0)), 1), 9)
+    coords = torch.arange(-radius, radius + 1, dtype=torch.float32, device=tensor.device)
+    kernel_1d = torch.exp(-0.5 * (coords / sigma) ** 2)
+    kernel_1d = kernel_1d / kernel_1d.sum()
+
+    _, c, h, w = tensor.shape
+    pad_mode_x = "reflect" if radius < w else "replicate"
+    pad_mode_y = "reflect" if radius < h else "replicate"
+
+    wx = kernel_1d.view(1, 1, 1, -1).repeat(c, 1, 1, 1)
+    wy = kernel_1d.view(1, 1, -1, 1).repeat(c, 1, 1, 1)
+
+    out = F.pad(tensor, (radius, radius, 0, 0), mode=pad_mode_x)
+    out = F.conv2d(out, wx, groups=c)
+    out = F.pad(out, (0, 0, radius, radius), mode=pad_mode_y)
+    out = F.conv2d(out, wy, groups=c)
+    return out
+
+
 class CrystallographicFilmGrain:
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
                 "image": ("IMAGE",),
-                "filling": ("FLOAT", {
-                    "default": 0.25, "min": 0.05, "max": 0.85, "step": 0.01,
-                    "tooltip": "Fraction of each emulsion layer surface covered by silver halide crystals.",
+                "preset": (PRESET_NAMES, {
+                    "default": "35mm Color Neg (Portra style)",
+                    "tooltip": "Select a film stock preset, or choose 'Custom' to use the manual emulsion sliders below. Strength, reference_resolution, gamma, seed, and mask always apply.",
                 }),
-                "grain_size": ("FLOAT", {
-                    "default": 5.0, "min": 0.5, "max": 64.0, "step": 0.1,
-                    "tooltip": "Mean crystal diameter in pixels at the reference resolution.",
+                "strength": ("FLOAT", {
+                    "default": 0.40, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Blend strength between the original image and the grained result.",
                 }),
                 "reference_resolution": ("INT", {
                     "default": 1024, "min": 0, "max": 8192, "step": 64,
                     "tooltip": "Target max(width, height) used to keep grain scale resolution-independent. Set to 0 for fixed pixel size.",
                 }),
+                "filling": ("FLOAT", {
+                    "default": 0.32, "min": 0.05, "max": 0.85, "step": 0.01,
+                    "tooltip": "Fraction of each emulsion layer surface covered by silver halide crystals (Custom preset only).",
+                }),
+                "grain_size": ("FLOAT", {
+                    "default": 1.3, "min": 0.5, "max": 64.0, "step": 0.1,
+                    "tooltip": "Mean crystal diameter in pixels at reference_resolution (Custom preset only).",
+                }),
                 "layers": ("INT", {
-                    "default": 30, "min": 5, "max": 120, "step": 1,
-                    "tooltip": "Number of stacked emulsion layers simulated sequentially.",
+                    "default": 60, "min": 5, "max": 120, "step": 1,
+                    "tooltip": "Number of stacked emulsion layers simulated sequentially (Custom preset only).",
                 }),
                 "size_variability": ("FLOAT", {
-                    "default": 0.25, "min": 0.05, "max": 2.0, "step": 0.05,
-                    "tooltip": "Log-normal standard deviation of crystal sizes. Higher values yield rougher, more organic grain.",
+                    "default": 0.30, "min": 0.05, "max": 2.0, "step": 0.05,
+                    "tooltip": "Log-normal standard deviation of crystal sizes (Custom preset only).",
                 }),
                 "channel_correlation": ("FLOAT", {
-                    "default": 0.67, "min": 0.0, "max": 1.0, "step": 0.01,
-                    "tooltip": "Probability that RGB channels share the same crystal germs (1.0 = monochrome structure, 0.0 = independent).",
+                    "default": 0.82, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Probability that RGB channels share the same crystal germs (Custom preset only).",
                 }),
                 "grain_colorfulness": ("FLOAT", {
-                    "default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
-                    "tooltip": "Chroma saturation of the grain residual (0.0 = pure luminance grain, 1.0 = full color grain).",
+                    "default": 0.35, "min": 0.0, "max": 1.0, "step": 0.01,
+                    "tooltip": "Chroma saturation of the grain residual: 0.0 = pure luminance grain, 1.0 = full color grain (Custom preset only).",
                 }),
-                "strength": ("FLOAT", {
-                    "default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01,
-                    "tooltip": "Blend strength between the original image and the grained result.",
+                "softness": ("FLOAT", {
+                    "default": 0.35, "min": 0.0, "max": 1.0, "step": 0.05,
+                    "tooltip": "Optical emulsion diffusion applied only to the grain residual without blurring the image (Custom preset only).",
                 }),
                 "gamma": ("FLOAT", {
                     "default": 2.4, "min": 1.0, "max": 3.0, "step": 0.1,
@@ -124,18 +230,30 @@ class CrystallographicFilmGrain:
     def apply_grain(
         self,
         image: torch.Tensor,
+        preset: str,
+        strength: float,
+        reference_resolution: int,
         filling: float,
         grain_size: float,
-        reference_resolution: int,
         layers: int,
         size_variability: float,
         channel_correlation: float,
         grain_colorfulness: float,
-        strength: float,
+        softness: float,
         gamma: float,
         seed: int,
         mask: torch.Tensor | None = None,
     ):
+        cfg = PRESETS.get(preset)
+        if cfg is not None:
+            filling = cfg["filling"]
+            grain_size = cfg["grain_size"]
+            layers = cfg["layers"]
+            size_variability = cfg["size_variability"]
+            channel_correlation = cfg["channel_correlation"]
+            grain_colorfulness = cfg["grain_colorfulness"]
+            softness = cfg["softness"]
+
         if strength <= 0.0 or layers <= 0:
             return (image,)
 
@@ -219,17 +337,25 @@ class CrystallographicFilmGrain:
         mean_out = accum.mean(dim=(1, 2, 3), keepdim=True).clamp(min=1e-6)
         grainy = (accum * (mean_in / mean_out)).clamp(0.0, 1.0)
 
-        # Highlight protection (printing model).
-        alpha_mask = 1.0 - linear_img
-        result_linear = (alpha_mask * grainy + (1.0 - alpha_mask) * linear_img).clamp(0.0, 1.0)
+        # Compute residual weighted by a perceptual tonal curve that protects deep shadows and highlights.
+        luma_weights = torch.tensor([0.2126, 0.7152, 0.0722], dtype=torch.float32, device=dev).view(1, 3, 1, 1)
+        luma_lin = (linear_img * luma_weights).sum(dim=1, keepdim=True) if c == 3 else linear_img
+        y_perc = luma_lin.clamp(0.0, 1.0).pow(1.0 / gamma)
+        tonal_weight = (
+            y_perc.pow(_TONAL_EXP_LOW) * (1.0 - y_perc).pow(_TONAL_EXP_HIGH) / _TONAL_PEAK_VAL
+        ).clamp(0.0, 1.0)
+
+        delta = (grainy - linear_img) * tonal_weight
 
         # Adjust grain colorfulness on the linear residual using Rec.709 luminance weights.
         if c == 3 and grain_colorfulness < 1.0:
-            delta = result_linear - linear_img
-            luma_weights = torch.tensor([0.2126, 0.7152, 0.0722], dtype=torch.float32, device=dev).view(1, 3, 1, 1)
             delta_luma = (delta * luma_weights).sum(dim=1, keepdim=True)
             delta = delta_luma + grain_colorfulness * (delta - delta_luma)
-            result_linear = (linear_img + delta).clamp(0.0, 1.0)
+
+        # Apply subtle scale-aware optical diffusion only to the grain residual.
+        if softness > 0.0:
+            sigma = min(softness * 1.8 * scale_factor, 3.0)
+            delta = apply_separable_gaussian(delta, sigma)
 
         # Apply global strength and optional spatial mask.
         blend = torch.full((b, 1, h, w), float(strength), dtype=torch.float32, device=dev)
@@ -245,7 +371,7 @@ class CrystallographicFilmGrain:
                 m = F.interpolate(m, size=(h, w), mode="bilinear", align_corners=False)
             blend.mul_(m.clamp(0.0, 1.0))
 
-        final_linear = (linear_img + blend * (result_linear - linear_img)).clamp(0.0, 1.0)
+        final_linear = (linear_img + blend * delta).clamp(0.0, 1.0)
 
         # Re-encode gamma and convert back to NHWC layout.
         out_rgb = final_linear.pow(1.0 / gamma).permute(0, 2, 3, 1)
