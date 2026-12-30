@@ -1,6 +1,15 @@
 import torch
 
-from .preclean import _CB_DIV, _CR_DIV, _KB, _KG, _KR, blur_2d_separable, compute_fft_spike_mask
+from .preclean import (
+    _CB_DIV,
+    _CR_DIV,
+    _KB,
+    _KG,
+    _KR,
+    _get_compute_device,
+    blur_2d_separable,
+    compute_fft_spike_mask,
+)
 
 INSPECTOR_MODES = [
     "FFT Spikes Detected",
@@ -45,50 +54,61 @@ class FilmArtifactInspector:
     FUNCTION = "inspect"
     CATEGORY = "image/postprocessing"
 
+    @torch.no_grad()
     def inspect(self, image: torch.Tensor, mode: str, fft_sensitivity: float, highpass_gain: float):
+        out_dev = image.device
+        dev = _get_compute_device(out_dev)
         orig_dtype = image.dtype
-        rgb = image[..., :3].to(torch.float32).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
-        c = rgb.shape[1]
+        b, h, w, _total_c = image.shape
 
-        if c == 3:
-            r, g, b_ch = rgb[:, 0:1], rgb[:, 1:2], rgb[:, 2:3]
-            y = _KR * r + _KG * g + _KB * b_ch
-            cb = (b_ch - y) / _CB_DIV
-            cr = (r - y) / _CR_DIV
-        else:
-            y = rgb
-            b_ch = rgb
-            cb = torch.zeros_like(y)
-            cr = torch.zeros_like(y)
+        chunk_size = 1 if (h * w) > 2_000_000 else 2
+        out_chunks = []
 
-        if mode == "FFT Spikes Detected":
-            spike_mask, log_mag, _baseline, _win_rms = compute_fft_spike_mask(y, sensitivity=fft_sensitivity)
-            norm = _normalize_log_mag(log_mag)
-            # Overlay detected periodic grid spikes in bright red over the grayscale FFT magnitude.
-            out_r = (norm + spike_mask * 0.9).clamp(0.0, 1.0)
-            out_g = (norm * (1.0 - 0.85 * spike_mask)).clamp(0.0, 1.0)
-            out_b = (norm * (1.0 - 0.85 * spike_mask)).clamp(0.0, 1.0)
-            out = torch.cat([out_r, out_g, out_b], dim=1)
-        elif mode == "FFT Spectrum (Luma)":
-            _spike, log_mag, _baseline, _win_rms = compute_fft_spike_mask(y, sensitivity=fft_sensitivity)
-            out = _normalize_log_mag(log_mag).repeat(1, 3, 1, 1)
-        elif mode == "FFT Spectrum (Chroma Cr)":
-            _spike, log_mag, _baseline, _win_rms = compute_fft_spike_mask(cr, sensitivity=fft_sensitivity)
-            out = _normalize_log_mag(log_mag).repeat(1, 3, 1, 1)
-        elif mode == "High-Pass (1px)":
-            hp = 0.5 + (y - blur_2d_separable(y, sigma=0.7)) * highpass_gain
-            out = hp.clamp(0.0, 1.0).repeat(1, 3, 1, 1)
-        elif mode == "High-Pass (2px)":
-            hp = 0.5 + (y - blur_2d_separable(y, sigma=1.5)) * highpass_gain
-            out = hp.clamp(0.0, 1.0).repeat(1, 3, 1, 1)
-        elif mode == "Channel: Blue":
-            out = b_ch.repeat(1, 3, 1, 1)
-        elif mode == "Channel: Cb":
-            out = (0.5 + cb * 2.0).clamp(0.0, 1.0).repeat(1, 3, 1, 1)
-        else:  # "Channel: Cr"
-            out = (0.5 + cr * 2.0).clamp(0.0, 1.0).repeat(1, 3, 1, 1)
+        for start in range(0, b, chunk_size):
+            end = min(start + chunk_size, b)
+            rgb = image[start:end, ..., :3].to(device=dev, dtype=torch.float32).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
+            c = rgb.shape[1]
 
-        return (out.permute(0, 2, 3, 1).to(dtype=orig_dtype),)
+            if c == 3:
+                r, g, b_ch = rgb[:, 0:1], rgb[:, 1:2], rgb[:, 2:3]
+                y = _KR * r + _KG * g + _KB * b_ch
+                cb = (b_ch - y) / _CB_DIV
+                cr = (r - y) / _CR_DIV
+            else:
+                y = rgb
+                b_ch = rgb
+                cb = torch.zeros_like(y)
+                cr = torch.zeros_like(y)
+
+            if mode == "FFT Spikes Detected":
+                spike_mask, log_mag, _baseline, _win_rms = compute_fft_spike_mask(y, sensitivity=fft_sensitivity)
+                norm = _normalize_log_mag(log_mag)
+                out_r = (norm + spike_mask * 0.9).clamp(0.0, 1.0)
+                out_g = (norm * (1.0 - 0.85 * spike_mask)).clamp(0.0, 1.0)
+                out_b = (norm * (1.0 - 0.85 * spike_mask)).clamp(0.0, 1.0)
+                out = torch.cat([out_r, out_g, out_b], dim=1)
+            elif mode == "FFT Spectrum (Luma)":
+                _spike, log_mag, _baseline, _win_rms = compute_fft_spike_mask(y, sensitivity=fft_sensitivity)
+                out = _normalize_log_mag(log_mag).repeat(1, 3, 1, 1)
+            elif mode == "FFT Spectrum (Chroma Cr)":
+                _spike, log_mag, _baseline, _win_rms = compute_fft_spike_mask(cr, sensitivity=fft_sensitivity)
+                out = _normalize_log_mag(log_mag).repeat(1, 3, 1, 1)
+            elif mode == "High-Pass (1px)":
+                hp = 0.5 + (y - blur_2d_separable(y, sigma=0.7)) * highpass_gain
+                out = hp.clamp(0.0, 1.0).repeat(1, 3, 1, 1)
+            elif mode == "High-Pass (2px)":
+                hp = 0.5 + (y - blur_2d_separable(y, sigma=1.5)) * highpass_gain
+                out = hp.clamp(0.0, 1.0).repeat(1, 3, 1, 1)
+            elif mode == "Channel: Blue":
+                out = b_ch.repeat(1, 3, 1, 1)
+            elif mode == "Channel: Cb":
+                out = (0.5 + cb * 2.0).clamp(0.0, 1.0).repeat(1, 3, 1, 1)
+            else:  # "Channel: Cr"
+                out = (0.5 + cr * 2.0).clamp(0.0, 1.0).repeat(1, 3, 1, 1)
+
+            out_chunks.append(out.permute(0, 2, 3, 1).to(device=out_dev, dtype=orig_dtype))
+
+        return (torch.cat(out_chunks, dim=0),)
 
 
 NODE_CLASS_MAPPINGS = {

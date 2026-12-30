@@ -9,6 +9,15 @@ _KB = 0.0722
 _CB_DIV = 2.0 * (1.0 - _KB)  # 1.8556
 _CR_DIV = 2.0 * (1.0 - _KR)  # 1.5748
 
+def _get_compute_device(fallback: torch.device) -> torch.device:
+    """Use ComfyUI's active GPU device even when input IMAGE tensors reside on CPU."""
+    try:
+        import comfy.model_management as mm
+        return mm.get_torch_device()
+    except Exception:
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        return fallback
 
 def _build_tukey_window_2d(h: int, w: int, dev: torch.device, alpha: float = 0.25) -> torch.Tensor:
     """Create a 2D Tukey (tapered cosine) window to suppress FFT border cross artifacts."""
@@ -310,6 +319,7 @@ class FilmPreClean:
     FUNCTION = "clean"
     CATEGORY = "image/postprocessing"
 
+    @torch.no_grad()
     def clean(
         self,
         image: torch.Tensor,
@@ -331,25 +341,25 @@ class FilmPreClean:
         if nothing_to_do:
             return (image,)
 
-        dev = image.device
+        out_dev = image.device
+        dev = _get_compute_device(out_dev)
         orig_dtype = image.dtype
+        b, h, w, total_c = image.shape
+        has_alpha = total_c > 3
 
-        if image.shape[-1] > 3:
-            rgb = image[..., :3]
-            extra_channels = image[..., 3:]
-        else:
-            rgb = image
-            extra_channels = None
-
-        x_all = rgb.to(torch.float32).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
-        b, _c, h, w = x_all.shape
-
-        # Process video batches in small chunks to prevent VRAM OOM.
+        # Process video batches in small chunks and transfer only the active chunk to GPU.
         chunk_size = 1 if (h * w) > 2_000_000 else 2
         out_chunks = []
+
         for start in range(0, b, chunk_size):
             end = min(start + chunk_size, b)
-            x_chunk = x_all[start:end]
+            cur_b = end - start
+
+            chunk = image[start:end]
+            rgb = chunk[..., :3] if has_alpha else chunk
+            extra_channels = chunk[..., 3:] if has_alpha else None
+
+            x_chunk = rgb.to(device=dev, dtype=torch.float32).clamp(0.0, 1.0).permute(0, 3, 1, 2).contiguous()
             cleaned = _process_chunk(
                 x_chunk,
                 grid_suppress=grid_suppress,
@@ -360,30 +370,27 @@ class FilmPreClean:
                 edge_protect=edge_protect,
                 radius=radius,
             )
-            out_chunks.append(cleaned)
 
-        filtered = torch.cat(out_chunks, dim=0)
+            if mask is not None:
+                if mask.ndim == 2:
+                    m_chunk = mask.unsqueeze(0).expand(cur_b, -1, -1)
+                else:
+                    indices = torch.arange(start, end, device=mask.device) % mask.shape[0]
+                    m_chunk = mask[indices]
+                m_chunk = m_chunk.to(device=dev, dtype=torch.float32).unsqueeze(1)
+                if m_chunk.shape[-2:] != (h, w):
+                    m_chunk = F.interpolate(m_chunk, size=(h, w), mode="bilinear", align_corners=False)
+                cleaned = (x_chunk + m_chunk.clamp(0.0, 1.0) * (cleaned - x_chunk)).clamp(0.0, 1.0)
 
-        if mask is not None:
-            m = mask.to(device=dev, dtype=torch.float32)
-            if m.ndim == 2:
-                m = m.unsqueeze(0)
-            if m.shape[0] != b:
-                indices = torch.arange(b, device=dev) % m.shape[0]
-                m = m[indices]
-            m = m.unsqueeze(1)
-            if m.shape[-2:] != (h, w):
-                m = F.interpolate(m, size=(h, w), mode="bilinear", align_corners=False)
-            filtered = (x_all + m.clamp(0.0, 1.0) * (filtered - x_all)).clamp(0.0, 1.0)
+            out_rgb = cleaned.permute(0, 2, 3, 1).to(device=out_dev)
+            if extra_channels is not None:
+                out_chunk = torch.cat([out_rgb, extra_channels.to(torch.float32)], dim=-1)
+            else:
+                out_chunk = out_rgb
 
-        out_rgb = filtered.permute(0, 2, 3, 1)
-        if extra_channels is not None:
-            out = torch.cat([out_rgb, extra_channels.to(torch.float32)], dim=-1)
-        else:
-            out = out_rgb
+            out_chunks.append(out_chunk.to(dtype=orig_dtype))
 
-        return (out.to(dtype=orig_dtype),)
-
+        return (torch.cat(out_chunks, dim=0),)
 
 NODE_CLASS_MAPPINGS = {
     "FilmPreClean": FilmPreClean,
