@@ -348,7 +348,7 @@ def _apply_spectral_lateral_ca(
         return img
 
     b = img.shape[0]
-    base_scale = lateral_ca * 0.012
+    base_scale = lateral_ca * 0.006
 
     def _warp_single(chan: torch.Tensor, band_u: float) -> torch.Tensor:
         if abs(band_u) < 1e-5:
@@ -386,29 +386,33 @@ def _apply_depth_loca_and_dof(
     longitudinal_ca: float,
     scale_factor: float,
 ) -> torch.Tensor:
-    """Fast depth-aware longitudinal CA (magenta in front of focus, green behind) + soft DoF."""
+    """Depth-aware longitudinal CA (magenta in front of focus, green behind) + soft DoF."""
     if depth_blur <= 0.0 and longitudinal_ca <= 0.0:
         return img
 
     z = depth - focus_distance
-    deadzone = 0.04
-    coc = ((z.abs() - deadzone) / max(1.0 - deadzone, 1e-4)).clamp(0.0, 1.0)
-    fg_mask = (z > deadzone).to(torch.float32)
-    bg_mask = (z < -deadzone).to(torch.float32)
+    deadzone = 0.05
+    coc = ((z.abs() - deadzone) / max(0.65 - deadzone, 1e-4)).clamp(0.0, 1.0)
+    fg_mask = ((z - deadzone) / 0.12).clamp(0.0, 1.0)
+    bg_mask = ((-z - deadzone) / 0.12).clamp(0.0, 1.0)
 
-    base_sigma = (depth_blur * 4.5 + longitudinal_ca * 1.8) * scale_factor
-    blur_s = _separable_gaussian(img, max(base_sigma * 0.45, 0.3))
-    blur_l = _separable_gaussian(img, max(base_sigma, 0.6))
+    # Stronger, visibly photographic blur radii (scales with reference_resolution).
+    base_sigma = (depth_blur * 9.0 + longitudinal_ca * 4.5) * scale_factor
+    blur_s = _separable_gaussian(img, max(base_sigma * 0.45, 0.6))
+    blur_l = _separable_gaussian(img, max(base_sigma, 1.2))
 
-    w_s = (coc * 2.0).clamp(0.0, 1.0) * (1.0 - ((coc - 0.5) * 2.0).clamp(0.0, 1.0))
-    w_l = ((coc - 0.5) * 2.0).clamp(0.0, 1.0)
-    w_sharp = (1.0 - w_s - w_l).clamp(min=0.0)
-
-    dof_img = img * w_sharp + blur_s * w_s + blur_l * w_l
+    if depth_blur > 0.0:
+        w_s = (coc * 2.0).clamp(0.0, 1.0) * (1.0 - ((coc - 0.5) * 2.0).clamp(0.0, 1.0))
+        w_l = ((coc - 0.5) * 2.0).clamp(0.0, 1.0)
+        w_sharp = (1.0 - w_s - w_l).clamp(min=0.0)
+        dof_img = img * w_sharp + blur_s * w_s + blur_l * w_l
+    else:
+        dof_img = img
 
     if longitudinal_ca > 0.0 and img.shape[1] == 3:
-        loca_fg = (coc * fg_mask * longitudinal_ca * 0.75).clamp(0.0, 1.0)
-        loca_bg = (coc * bg_mask * longitudinal_ca * 0.75).clamp(0.0, 1.0)
+        # Visible fast-prime LoCA: purple/magenta defocus in front, green/cyan behind.
+        loca_fg = (coc * fg_mask * longitudinal_ca * 1.4).clamp(0.0, 1.0)
+        loca_bg = (coc * bg_mask * longitudinal_ca * 1.4).clamp(0.0, 1.0)
 
         r_out = dof_img[:, 0:1] * (1.0 - loca_fg) + blur_l[:, 0:1] * loca_fg
         g_out = dof_img[:, 1:2] * (1.0 - loca_bg) + blur_l[:, 1:2] * loca_bg
@@ -562,6 +566,19 @@ class OpticalLensPSF:
                 and not has_depth
             )
         )
+        eff_focus = focus_distance
+        if has_depth and auto_adapt:
+            d0 = depth_map[0:1].to(device=dev, dtype=torch.float32)
+            if d0.ndim == 4:
+                d0 = d0.mean(dim=-1, keepdim=True).permute(0, 3, 1, 2)
+            else:
+                d0 = d0.unsqueeze(1)
+            dh, dw = d0.shape[-2:]
+            _, _, r_d, _ = _build_field_coords(dh, dw, dev)
+            c_vals = d0[0, 0][r_d < 0.25]
+            if c_vals.numel() > 0:
+                eff_focus = float(torch.median(c_vals.reshape(-1).to("cpu")).item())
+            report += f"\nAuto-focus depth (r<0.25): {eff_focus:.2f}"
         if nothing_to_do:
             return (image, report)
 
@@ -629,7 +646,7 @@ class OpticalLensPSF:
                 work = _apply_depth_loca_and_dof(
                     work,
                     d_chunk.clamp(0.0, 1.0),
-                    focus_distance=focus_distance,
+                    focus_distance=eff_focus,
                     depth_blur=depth_blur,
                     longitudinal_ca=longitudinal_ca,
                     scale_factor=scale_factor,
