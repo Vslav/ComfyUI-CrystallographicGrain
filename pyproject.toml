@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-crystallographic-grain"
-description = "Physically-based photographic film grain synthesis, optical lens PSF & Seidel aberration simulation, darktable Uniform Color Space grading, signal pre-cleaning, and artifact inspector nodes for ComfyUI."
-version = "1.6.0"
+description = "Physically-based photographic film grain synthesis, adaptive optical lens PSF & Seidel aberration simulation, darktable Uniform Color Space grading, signal pre-cleaning, and diagnostic nodes for ComfyUI."
+version = "1.7.0"
 license = { text = "MIT" }
 dependencies = []
 
